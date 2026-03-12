@@ -1,71 +1,116 @@
 const std = @import("std");
-const Io = std.Io;
 
-const zig_lru = @import("zig_lru");
+const RingError = error{
+    BufferFull,
+};
 
-pub fn main(init: std.process.Init) !void {
-    // Prints to stderr, unbuffered, ignoring potential errors.
-    std.debug.print("All your {s} are belong to us.\n", .{"codebase"});
+const Ringbuff = struct {
+    data: []f32,
+    writeIdx: usize,
+    readIdx: usize,
+    mask: usize,
 
-    // This is appropriate for anything that lives as long as the process.
-    const arena: std.mem.Allocator = init.arena.allocator();
-
-    // Accessing command line arguments:
-    const args = try init.minimal.args.toSlice(arena);
-    for (args) |arg| {
-        std.log.info("arg: {s}", .{arg});
+    fn new(size: usize, allocator: std.mem.Allocator) !Ringbuff {
+        std.debug.assert(std.math.isPowerOfTwo(size));
+        const data = try allocator.alloc(f32, size);
+        return Ringbuff{ .data = data, .writeIdx = 0, .readIdx = 0, .mask = size - 1 };
     }
 
-    // In order to do I/O operations need an `Io` instance.
-    const io = init.io;
+    fn deinit(self: *Ringbuff, allocator: std.mem.Allocator) void {
+        allocator.free(self.data);
+    }
 
-    // Stdout is for the actual output of your application, for example if you
-    // are implementing gzip, then only the compressed bytes should be sent to
-    // stdout, not any debugging messages.
-    var stdout_buffer: [1024]u8 = undefined;
-    var stdout_file_writer: Io.File.Writer = .init(.stdout(), io, &stdout_buffer);
-    const stdout_writer = &stdout_file_writer.interface;
+    inline fn insert(self: *Ringbuff, item: f32) !void {
+        const nextIdx = (self.writeIdx + 1) & self.mask;
+        if (nextIdx == self.readIdx) {
+            return error.BufferFull;
+        }
+        self.data[self.writeIdx] = item;
+        self.writeIdx = nextIdx;
+    }
 
-    try zig_lru.printAnotherMessage(stdout_writer);
+    inline fn pop(self: *Ringbuff) ?f32 {
+        if (self.readIdx == self.writeIdx) return null;
+        const item = self.data[self.readIdx];
+        self.readIdx = (self.readIdx + 1) & self.mask;
+        return item;
+    }
+};
 
-    try stdout_writer.flush(); // Don't forget to flush!
+test "basic wrap around and capacity" {
+    const allocator = std.testing.allocator;
+    var rb = try Ringbuff.new(4, allocator);
+    defer rb.deinit(allocator);
+
+    // Fill buffer
+    try rb.insert(10.0);
+    try rb.insert(20.0);
+    try rb.insert(30.0);
+
+    // Another item should fail
+    try std.testing.expectError(error.BufferFull, rb.insert(40.0));
+
+    try std.testing.expectEqual(@as(?f32, 10.0), rb.pop());
+    try std.testing.expectEqual(@as(?f32, 20.0), rb.pop());
+
+    // Test Wrap-around
+    try rb.insert(40.0);
+    try rb.insert(50.0);
+
+    try std.testing.expectEqual(@as(?f32, 30.0), rb.pop());
+    try std.testing.expectEqual(@as(?f32, 40.0), rb.pop());
+    try std.testing.expectEqual(@as(?f32, 50.0), rb.pop());
+
+    try std.testing.expectEqual(@as(?f32, null), rb.pop());
 }
 
-test "simple test" {
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(i32) = .empty;
-    defer list.deinit(gpa); // Try commenting this out and see if zig detects the memory leak!
-    try list.append(gpa, 42);
-    try std.testing.expectEqual(@as(i32, 42), list.pop());
+test "fill and empty" {
+    const allocator = std.testing.allocator;
+    var rb = try Ringbuff.new(2, allocator);
+    defer rb.deinit(allocator);
+
+    try rb.insert(1.1);
+    try std.testing.expectError(error.BufferFull, rb.insert(2.2));
+
+    _ = rb.pop();
+    try std.testing.expect(rb.pop() == null);
 }
 
-test "fuzz example" {
-    try std.testing.fuzz({}, testOne, .{});
-}
+test "large buffer wrap and drain" {
+    const allocator = std.testing.allocator;
+    const size = 1024;
+    var rb = try Ringbuff.new(size, allocator);
+    defer rb.deinit(allocator);
 
-fn testOne(context: void, smith: *std.testing.Smith) !void {
-    _ = context;
-    // Try passing `--fuzz` to `zig build test` and see if it manages to fail this test case!
+    // Fill the buffer
+    var i: usize = 0;
+    while (i < size - 1) : (i += 1) {
+        try rb.insert(@floatFromInt(i));
+    }
 
-    const gpa = std.testing.allocator;
-    var list: std.ArrayList(u8) = .empty;
-    defer list.deinit(gpa);
-    while (!smith.eos()) switch (smith.value(enum { add_data, dup_data })) {
-        .add_data => {
-            const slice = try list.addManyAsSlice(gpa, smith.value(u4));
-            smith.bytes(slice);
-        },
-        .dup_data => {
-            if (list.items.len == 0) continue;
-            if (list.items.len > std.math.maxInt(u32)) return error.SkipZigTest;
-            const len = smith.valueRangeAtMost(u32, 1, @min(32, list.items.len));
-            const off = smith.valueRangeAtMost(u32, 0, @intCast(list.items.len - len));
-            try list.appendSlice(gpa, list.items[off..][0..len]);
-            try std.testing.expectEqualSlices(
-                u8,
-                list.items[off..][0..len],
-                list.items[list.items.len - len ..],
-            );
-        },
-    };
+    // Should fail as it is full
+    try std.testing.expectError(error.BufferFull, rb.insert(9999.0));
+
+    // Drain half the buffer
+    var count: usize = 0;
+    while (count < 512) : (count += 1) {
+        const val = rb.pop() orelse return error.TestUnexpectedNull;
+        try std.testing.expectEqual(@as(f32, @floatFromInt(count)), val);
+    }
+
+    // Fill it back up
+    i = 0;
+    while (i < 512) : (i += 1) {
+        try rb.insert(@floatFromInt(i + 1000));
+    }
+
+    // Drain it again from max capacity, drain count should be size - 1
+    var drained_count: usize = 0;
+    while (rb.pop()) |_| {
+        drained_count += 1;
+    }
+
+    try std.testing.expectEqual(@as(usize, 1023), drained_count);
+
+    try std.testing.expectEqual(@as(?f32, null), rb.pop());
 }
